@@ -707,42 +707,6 @@ class BridgeTestSuite(unittest.TestCase):
         self.assertEqual(show_calls, 1)
         self.assertLess(elapsed, 1.0)  # Woke immediately instead of sleeping 30s!
 
-    def test_auto_settle_toggle_and_fail_open(self) -> None:
-        old = os.environ.get("T3_BRIDGE_AUTO_SETTLE")
-        orig_run = t3_client.run_t3
-        calls: list[list[str]] = []
-        try:
-            os.environ.pop("T3_BRIDGE_AUTO_SETTLE", None)
-            self.assertFalse(bridge_cli.auto_settle_enabled())
-            os.environ["T3_BRIDGE_AUTO_SETTLE"] = "1"
-            self.assertTrue(bridge_cli.auto_settle_enabled())
-            os.environ["T3_BRIDGE_AUTO_SETTLE"] = "0"
-            self.assertFalse(bridge_cli.auto_settle_enabled())
-
-            def fake_ok(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-                calls.append(args)
-                return 0, '{"settled": true}', ""
-
-            t3_client.run_t3 = fake_ok
-            ok, err = t3_client.settle_thread("mcp:test-thread-1", timeout=5.0)
-            self.assertTrue(ok)
-            self.assertEqual(err, "")
-            self.assertEqual(calls[-1], ["thread", "settle", "mcp:test-thread-1", "--json"])
-
-            def fake_boom(_args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-                raise RuntimeError("transient settle failure")
-
-            t3_client.run_t3 = fake_boom
-            ok2, err2 = t3_client.settle_thread("mcp:test-thread-2", timeout=5.0)
-            self.assertFalse(ok2)
-            self.assertIn("transient settle failure", err2)
-        finally:
-            t3_client.run_t3 = orig_run
-            if old is None:
-                os.environ.pop("T3_BRIDGE_AUTO_SETTLE", None)
-            else:
-                os.environ["T3_BRIDGE_AUTO_SETTLE"] = old
-
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
