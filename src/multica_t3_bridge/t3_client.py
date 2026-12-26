@@ -202,6 +202,26 @@ def _sleep_until(delay: float, deadline: Optional[float]) -> bool:
     return deadline is None or time.monotonic() < deadline
 
 
+def settle_thread(
+    thread_id: str,
+    *,
+    timeout: float = 10.0,
+) -> tuple[bool, str]:
+    """Best-effort `t3 thread settle` so finished Multica threads leave T3 active list."""
+    if not thread_id:
+        return False, "empty thread_id"
+    try:
+        rc, out, err = run_t3(
+            ["thread", "settle", thread_id, "--json"],
+            timeout=timeout,
+        )
+    except Exception as exc:
+        return False, str(exc)
+    if rc == 0:
+        return True, ""
+    return False, (err.strip() or out.strip() or f"exit={rc}")
+
+
 def run_t3_with_retry(
     args: list[str],
     *,

@@ -35,6 +35,11 @@ def compact_resume_enabled() -> bool:
     return raw not in ("0", "false", "off", "no")
 
 
+def auto_settle_enabled() -> bool:
+    raw = os.environ.get("T3_BRIDGE_AUTO_SETTLE", "0").strip().lower()
+    return raw in ("1", "true", "on", "yes")
+
+
 def compact_resumed_prompt(prompt: str) -> str:
     """Trim repeated stateless-CLI boilerplate from Multica resumed prompts.
 
@@ -575,6 +580,15 @@ def main(argv: list[str]) -> int:
         duration = round(time.monotonic() - started, 3)
 
         if outcome == "completed":
+            if thread_id and auto_settle_enabled():
+                settled_ok, settle_err = t3_client.settle_thread(
+                    thread_id, timeout=5.0
+                )
+                if not settled_ok and settle_err:
+                    print(
+                        f"[multica-t3-bridge] auto-settle skipped for {thread_id}: {settle_err}",
+                        file=sys.stderr,
+                    )
             if stream_json:
                 with _emit_lock:
                     _stream_finished = True
