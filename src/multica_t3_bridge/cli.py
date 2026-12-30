@@ -584,6 +584,16 @@ def main(argv: list[str]) -> int:
                 if proxy is not None
                 else None
             ),
+            is_stop_incomplete=(
+                (lambda: proxy is not None and proxy.last_stop_fully_idle is False)
+                if proxy is not None
+                else None
+            ),
+            get_incomplete_stop_count=(
+                (lambda: proxy.incomplete_stop_count if proxy is not None else 0)
+                if proxy is not None
+                else None
+            ),
         )
         duration = round(time.monotonic() - started, 3)
 

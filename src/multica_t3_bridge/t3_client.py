@@ -339,6 +339,17 @@ def _extract_reply_for_run(messages: object, run_id: str) -> str:
     return "\n\n".join(parts)
 
 
+def _run_has_user_message(messages: object, run_id: str) -> bool:
+    if not isinstance(messages, list) or not run_id:
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("role") == "user" and msg.get("runId") == run_id:
+            return True
+    return False
+
+
 def _extract_json_array(raw: str) -> Optional[list]:
     text = raw.strip()
     if not text:
@@ -434,6 +445,8 @@ def poll_thread_until_done(
     deadline: Optional[float],
     stop_event: Optional[threading.Event] = None,
     is_push_confirmed: Optional[Callable[[], bool]] = None,
+    is_stop_incomplete: Optional[Callable[[], bool]] = None,
+    get_incomplete_stop_count: Optional[Callable[[], int]] = None,
 ) -> tuple[str, str, str]:
     """Wait until `run_id` (and any background-task wakeups) finish.
 
@@ -445,6 +458,7 @@ def poll_thread_until_done(
     target_ord = _run_ordinal(current_run_id)
     awaiting_bg_wakeup = False
     bg_grace_checks = 0
+    seen_incomplete_stops = 0
     fast_rechecks_left = 0
     consecutive_errors = 0
     transient_errors = 0
@@ -532,10 +546,19 @@ def poll_thread_until_done(
         pending_req = int(thread.get("pendingRequestCount") or 0)
         latest_ord = _run_ordinal(latest_run_id)
 
+        if get_incomplete_stop_count is not None:
+            cur_incomplete_stops = get_incomplete_stop_count()
+            if cur_incomplete_stops > seen_incomplete_stops:
+                awaiting_bg_wakeup = True
+                seen_incomplete_stops = cur_incomplete_stops
+
         if current_run_id and latest_run_id != current_run_id:
             if target_ord is not None and latest_ord is not None and latest_ord > target_ord:
-                if awaiting_bg_wakeup:
-                    # Background task completed and woke a follow-up run; track it to completion.
+                if awaiting_bg_wakeup or not _run_has_user_message(
+                    show.get("messages"), latest_run_id
+                ):
+                    # Background task completed and woke a follow-up run; adopt it and
+                    # fall through to evaluate its status on this poll response.
                     current_run_id = latest_run_id
                     target_ord = latest_ord
                     awaiting_bg_wakeup = False
@@ -554,17 +577,23 @@ def poll_thread_until_done(
         if status in ("preparing", "queued", "starting", "running"):
             continue
 
+        stop_incomplete = bool(is_stop_incomplete and is_stop_incomplete())
+
         if status == "waiting":
             if pending_req > 0:
                 return "waiting", _extract_reply_for_run(show.get("messages"), current_run_id), ""
-            if _has_pending_background_activity(thread, thread_id, project_target, deadline):
+            if stop_incomplete or _has_pending_background_activity(
+                thread, thread_id, project_target, deadline
+            ):
                 awaiting_bg_wakeup = True
                 bg_grace_checks = 0
                 continue
             return "waiting", _extract_reply_for_run(show.get("messages"), current_run_id), ""
 
         if status in ("completed", "idle"):
-            if _has_pending_background_activity(thread, thread_id, project_target, deadline):
+            if stop_incomplete or _has_pending_background_activity(
+                thread, thread_id, project_target, deadline
+            ):
                 awaiting_bg_wakeup = True
                 bg_grace_checks = 0
                 continue

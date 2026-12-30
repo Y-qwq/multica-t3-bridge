@@ -131,6 +131,7 @@ class SteerProxyServer:
         self.stop_event = threading.Event()
         self._hook_confirmed = False
         self._last_stop_fully_idle: Optional[bool] = None
+        self._incomplete_stop_count = 0
 
     @property
     def hook_confirmed(self) -> bool:
@@ -141,6 +142,11 @@ class SteerProxyServer:
     def last_stop_fully_idle(self) -> Optional[bool]:
         with self._lock:
             return self._last_stop_fully_idle
+
+    @property
+    def incomplete_stop_count(self) -> int:
+        with self._lock:
+            return self._incomplete_stop_count
 
     def start(self) -> None:
         proxy = self
@@ -241,6 +247,8 @@ class SteerProxyServer:
             self._last_stop_fully_idle = (
                 fully_idle if isinstance(fully_idle, bool) else None
             )
+            if fully_idle is False:
+                self._incomplete_stop_count += 1
 
         # Only wake immediately when all background tasks are done (`fullyIdle` is not False).
         if fully_idle is not False:
@@ -262,6 +270,7 @@ class SteerProxyServer:
                 # Subagent conversation inside the same T3 thread: do not steal parent steer.
                 return {}
             self._hook_confirmed = True
+            self._last_stop_fully_idle = None
 
         if not self.daemon_url or not self.daemon_token:
             return {}

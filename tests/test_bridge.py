@@ -509,6 +509,20 @@ class BridgeTestSuite(unittest.TestCase):
                 )
                 self.assertEqual(json.loads(r_busy_stop.stdout), {})
                 self.assertFalse(proxy.stop_event.is_set())
+                self.assertIs(proxy.last_stop_fully_idle, False)
+                self.assertEqual(proxy.incomplete_stop_count, 1)
+
+                # Subsequent PreInvocation clears last_stop_fully_idle while keeping incomplete_stop_count.
+                subprocess.run(
+                    [str(REPO_ROOT / "bin" / "multica-t3-steer-hook")],
+                    input=json.dumps({"conversationId": "acp-parent-1"}),
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertIsNone(proxy.last_stop_fully_idle)
+                self.assertEqual(proxy.incomplete_stop_count, 1)
 
                 # Parent Stop with fullyIdle=True MUST wake immediately!
                 r_idle_stop = subprocess.run(
@@ -521,6 +535,7 @@ class BridgeTestSuite(unittest.TestCase):
                 )
                 self.assertEqual(json.loads(r_idle_stop.stdout), {})
                 self.assertTrue(proxy.stop_event.is_set())
+                self.assertIs(proxy.last_stop_fully_idle, True)
             finally:
                 proxy.close()
                 daemon.shutdown()
@@ -726,6 +741,147 @@ class BridgeTestSuite(unittest.TestCase):
         self.assertEqual(err, "")
         self.assertEqual(show_calls, 1)
         self.assertLess(elapsed, 1.0)  # Woke immediately instead of sleeping 30s!
+
+    def test_poll_adopts_background_wakeup_run_after_incomplete_stop_and_sleep(self) -> None:
+        tid = "mcp:33333333-4444-5555-6666-777777777777"
+        run1 = f"run:thread:{tid}:ordinal:1"
+        run2 = f"run:thread:{tid}:ordinal:2"
+
+        # Simulate: Stop(fullyIdle=False) occurred while sleeping; before the next
+        # poll fires, the background task already woke run2 (active, no user msg).
+        incomplete_count = 1
+        stop_incomplete = False
+        show_responses = iter(
+            [
+                {
+                    "thread": {"threadId": tid, "status": "running", "latestRunId": run2, "activeRunId": run2, "pendingRequestCount": 0},
+                    "messages": [
+                        {"role": "user", "runId": run1, "text": "Do the task"},
+                        {"role": "assistant", "runId": run1, "text": "Waiting for background test..."},
+                    ],
+                },
+                {
+                    "thread": {"threadId": tid, "status": "completed", "latestRunId": run2, "activeRunId": None, "pendingRequestCount": 0},
+                    "messages": [
+                        {"role": "user", "runId": run1, "text": "Do the task"},
+                        {"role": "assistant", "runId": run1, "text": "Waiting for background test..."},
+                        {"role": "assistant", "runId": run2, "text": "All done and pushed."},
+                    ],
+                },
+            ]
+        )
+
+        def fake_run_t3(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+            if args[:2] == ["thread", "show"]:
+                return 0, json.dumps(next(show_responses)), ""
+            if args[:2] == ["thread", "list"]:
+                return 0, json.dumps([{"threadId": tid, "pendingBackgroundTasks": [], "blockedOnThreadWait": False}]), ""
+            raise AssertionError(f"unexpected args: {args}")
+
+        orig_run = t3_client.run_t3
+        orig_interval = t3_client.POLL_INTERVAL_SECONDS
+        try:
+            t3_client.run_t3 = fake_run_t3
+            t3_client.POLL_INTERVAL_SECONDS = 0.001
+            outcome, reply, err = t3_client.poll_thread_until_done(
+                tid,
+                run1,
+                project_target="/tmp/fake-proj",
+                deadline=None,
+                is_stop_incomplete=lambda: stop_incomplete,
+                get_incomplete_stop_count=lambda: incomplete_count,
+            )
+        finally:
+            t3_client.run_t3 = orig_run
+            t3_client.POLL_INTERVAL_SECONDS = orig_interval
+
+        self.assertEqual(outcome, "completed")
+        self.assertEqual(reply, "All done and pushed.")
+        self.assertEqual(err, "")
+
+    def test_poll_holds_while_stop_fully_idle_is_false_even_when_t3_bg_list_empty(self) -> None:
+        tid = "mcp:44444444-5555-6666-7777-888888888888"
+        run1 = f"run:thread:{tid}:ordinal:1"
+        run2 = f"run:thread:{tid}:ordinal:2"
+
+        # Poll 1: thread appears completed/idle with empty pendingBackgroundTasks,
+        # but Antigravity Stop hook reported fullyIdle=False -> must keep waiting.
+        # Poll 2: run2 already completed with fullyIdle=True -> adopt run2 and finish.
+        state = {"incomplete": True, "count": 1, "poll": 0}
+
+        def fake_run_t3(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+            if args[:2] == ["thread", "show"]:
+                state["poll"] += 1
+                if state["poll"] == 1:
+                    return 0, json.dumps({
+                        "thread": {"threadId": tid, "status": "completed", "latestRunId": run1, "activeRunId": None, "pendingRequestCount": 0},
+                        "messages": [{"role": "assistant", "runId": run1, "text": "Waiting for tsc..."}],
+                    }), ""
+                state["incomplete"] = False
+                return 0, json.dumps({
+                    "thread": {"threadId": tid, "status": "completed", "latestRunId": run2, "activeRunId": None, "pendingRequestCount": 0},
+                    "messages": [
+                        {"role": "assistant", "runId": run1, "text": "Waiting for tsc..."},
+                        {"role": "assistant", "runId": run2, "text": "Final reply after tsc"},
+                    ],
+                }), ""
+            if args[:2] == ["thread", "list"]:
+                return 0, json.dumps([{"threadId": tid, "pendingBackgroundTasks": [], "blockedOnThreadWait": False}]), ""
+            raise AssertionError(f"unexpected args: {args}")
+
+        orig_run = t3_client.run_t3
+        orig_interval = t3_client.POLL_INTERVAL_SECONDS
+        try:
+            t3_client.run_t3 = fake_run_t3
+            t3_client.POLL_INTERVAL_SECONDS = 0.001
+            outcome, reply, err = t3_client.poll_thread_until_done(
+                tid,
+                run1,
+                project_target="/tmp/fake-proj",
+                deadline=None,
+                is_stop_incomplete=lambda: state["incomplete"],
+                get_incomplete_stop_count=lambda: state["count"],
+            )
+        finally:
+            t3_client.run_t3 = orig_run
+            t3_client.POLL_INTERVAL_SECONDS = orig_interval
+
+        self.assertEqual(outcome, "completed")
+        self.assertEqual(reply, "Final reply after tsc")
+        self.assertEqual(err, "")
+
+    def test_poll_does_not_hijack_separate_user_followup_run(self) -> None:
+        tid = "mcp:55555555-6666-7777-8888-999999999999"
+        run1 = f"run:thread:{tid}:ordinal:1"
+        run2 = f"run:thread:{tid}:ordinal:2"
+
+        def fake_run_t3(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+            if args[:2] == ["thread", "show"]:
+                return 0, json.dumps({
+                    "thread": {"threadId": tid, "status": "running", "latestRunId": run2, "activeRunId": run2, "pendingRequestCount": 0},
+                    "messages": [
+                        {"role": "user", "runId": run1, "text": "Original task"},
+                        {"role": "assistant", "runId": run1, "text": "Original reply"},
+                        {"role": "user", "runId": run2, "text": "Unrelated human follow-up"},
+                    ],
+                }), ""
+            raise AssertionError(f"unexpected args: {args}")
+
+        orig_run = t3_client.run_t3
+        orig_interval = t3_client.POLL_INTERVAL_SECONDS
+        try:
+            t3_client.run_t3 = fake_run_t3
+            t3_client.POLL_INTERVAL_SECONDS = 0.001
+            outcome, reply, err = t3_client.poll_thread_until_done(
+                tid, run1, project_target="/tmp/fake-proj", deadline=None
+            )
+        finally:
+            t3_client.run_t3 = orig_run
+            t3_client.POLL_INTERVAL_SECONDS = orig_interval
+
+        self.assertEqual(outcome, "completed")
+        self.assertEqual(reply, "Original reply")
+        self.assertEqual(err, "")
 
 
 if __name__ == "__main__":
